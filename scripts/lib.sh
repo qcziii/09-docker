@@ -3,7 +3,7 @@
 # They need bash, curl, mvn and docker with Compose v2 (on Windows: Git Bash + Docker Desktop).
 
 # Git Bash on Windows: do not turn arguments starting with / into Windows paths
-# (needed for docker commands). mvn must run without it, see build_jar.
+# (needed for docker commands). mvn and curl must run without it, see build_jar and hcurl.
 export MSYS_NO_PATHCONV=1
 APP=${APP:-http://localhost:8080}
 LIB_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -14,7 +14,8 @@ PASS=0
 FAIL=0
 BODY_FILE=$(mktemp)
 OUT_FILE=$(mktemp)
-trap 'rm -f "$BODY_FILE" "$OUT_FILE"' EXIT
+ERR_FILE=$(mktemp)
+trap 'rm -f "$BODY_FILE" "$OUT_FILE" "$ERR_FILE"' EXIT
 
 # All docker compose commands run in the scenario directory
 cd "$SCEN_DIR" || exit 1
@@ -43,6 +44,11 @@ stop_other_scenarios() {
     fi
   done
 }
+
+# curl with MSYS path conversion. In Git Bash curl is a native Windows program (mingw64/bin/curl.exe):
+# with MSYS_NO_PATHCONV=1 it gets paths like /tmp/tmp.XXXX or /dev/null unconverted, cannot open them
+# and gives up before connecting, so every request ends with HTTP 000 and an empty body.
+hcurl() { env -u MSYS_NO_PATHCONV curl "$@"; }
 
 # Builds the application jar on the host (target/shop.jar), as described in ZADANIE.md.
 build_jar() {
@@ -76,11 +82,13 @@ cid() { docker compose ps -a -q "$1" 2>/dev/null | head -n 1; }
 # docker inspect with a format for the service container: insp app '{{.State.ExitCode}}'
 insp() { local id; id=$(cid "$1"); [ -n "$id" ] && docker inspect -f "$2" "$id" 2>/dev/null | tr -d '\r'; }
 
-# Waits until the application answers at $APP (or at least prints "Started" in the logs).
-# Stops right away when the container has exited or is restarting.
+# Waits until the application answers at $APP with any HTTP code (404 counts too, 502 from a proxy does not).
+# Stops right away when the container has exited or is restarting. When Spring printed "Started"
+# but the application still does not answer after 20 s, reports it and returns 1 (the checks
+# below then show what exactly is wrong). When nothing happens within the timeout, ends the check.
 wait_app() {
-  local timeout=${1:-90} svc=${2:-app} i code state restarts started="" answered=""
-  info "czekam na aplikację (max $timeout s)"
+  local timeout=${1:-90} svc=${2:-app} i code state restarts started="" answered="" err=""
+  info "czekam, aż aplikacja odpowie pod $APP (max $timeout s)"
   for ((i = 0; i < timeout; i++)); do
     state=$(insp "$svc" '{{.State.Status}}')
     restarts=$(insp "$svc" '{{.RestartCount}}')
@@ -93,22 +101,34 @@ wait_app() {
       log_hint "$svc"
       summary
     fi
-    # The application answers: watch it for 3 more seconds in case it dies right after startup.
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "$APP/actuator/health")
+    code=$(hcurl -sS -o /dev/null -w '%{http_code}' --max-time 2 "$APP/" 2> "$ERR_FILE")
+    err=$(tr -d '\r' < "$ERR_FILE" | tail -n 1)
     if [ "$code" != "000" ] && [ "$code" != "502" ]; then
+      # The application answers: watch it for 3 more seconds in case it dies right after startup.
       [ -z "$answered" ] && answered=$i
-      (( i - answered >= 3 )) && return 0
+      if (( i - answered >= 3 )); then
+        info "aplikacja odpowiada (po $i s)"
+        return 0
+      fi
+    else
+      answered=""
     fi
-    # Spring printed "Started" but the application does not answer: give it 15 more seconds
-    # (for an error right after startup, or because it is simply unreachable).
     if [ -z "$started" ] && (( i % 3 == 2 )) && docker compose logs "$svc" 2>/dev/null | grep -q "Started ShopApplication"; then
       started=$i
     fi
-    if [ -n "$started" ] && (( i - started >= 15 )); then return 0; fi
+    if [ -n "$started" ] && (( i - started >= 20 )); then
+      bad "Aplikacja wystartowała w kontenerze (Started ShopApplication), ale po 20 s dalej nie odpowiada pod $APP ($(curl_reason "$code" "$err"))"
+      return 1
+    fi
     sleep 1
   done
-  bad "Aplikacja nie odpowiada pod $APP po $timeout s (kontener $svc: $(docker compose ps -a --format '{{.Status}}' "$svc"))"
+  bad "Aplikacja nie odpowiada pod $APP po $timeout s ($(curl_reason "$code" "$err"); kontener $svc: $(docker compose ps -a --format '{{.Status}}' "$svc"))"
   summary
+}
+
+# Short description of a failed request: "HTTP 502" or curl's error message.
+curl_reason() {
+  if [ "$1" != "000" ]; then echo "HTTP $1"; else echo "${2:-brak odpowiedzi}"; fi
 }
 
 # The most important lines from the service logs: error causes, or the last lines if there are none.
@@ -121,12 +141,13 @@ log_hint() {
   echo "         Całość: docker compose logs $1 (w katalogu scenariusza)"
 }
 
-# Sends a request; sets CODE, BODY and HEADERS. Arguments as for curl.
+# Sends a request; sets CODE, BODY, HEADERS and CURL_ERR (curl's error, when CODE is 000). Arguments as for curl.
 call() {
   local hdr
   hdr=$(mktemp)
   : > "$BODY_FILE"
-  CODE=$(curl -s -o "$BODY_FILE" -D "$hdr" -w '%{http_code}' --max-time "${MAX_TIME:-15}" "$@")
+  CODE=$(hcurl -sS -o "$BODY_FILE" -D "$hdr" -w '%{http_code}' --max-time "${MAX_TIME:-15}" "$@" 2> "$ERR_FILE")
+  CURL_ERR=$(tr -d '\r' < "$ERR_FILE" | tail -n 1)
   BODY=$(cat "$BODY_FILE")
   HEADERS=$(tr -d '\r' < "$hdr")
   rm -f "$hdr"
@@ -136,7 +157,7 @@ call() {
 expect_status() {
   local desc=$1 expected=$2; shift 2
   call "$@"
-  if [ "$CODE" = "$expected" ]; then ok "$desc (HTTP $CODE)"; else bad "$desc: oczekiwano HTTP $expected, jest HTTP $CODE. Body: ${BODY:0:300}"; fi
+  if [ "$CODE" = "$expected" ]; then ok "$desc (HTTP $CODE)"; else bad "$desc: oczekiwano HTTP $expected, jest HTTP $CODE. $(no_answer_or_body)"; fi
 }
 
 # expect_body "description" 'fragment' <curl arguments>  (also checks for HTTP 2xx)
@@ -146,8 +167,13 @@ expect_body() {
   if [[ "$CODE" == 2* ]] && grep -qF -- "$fragment" "$BODY_FILE"; then
     ok "$desc"
   else
-    bad "$desc: oczekiwano HTTP 2xx i fragmentu $fragment, jest HTTP $CODE. Body: ${BODY:0:300}"
+    bad "$desc: oczekiwano HTTP 2xx i fragmentu $fragment, jest HTTP $CODE. $(no_answer_or_body)"
   fi
+}
+
+# For HTTP 000 curl's error (no answer at all), otherwise the beginning of the body.
+no_answer_or_body() {
+  if [ "$CODE" = "000" ]; then echo "${CURL_ERR:-curl: brak odpowiedzi}"; else echo "Body: ${BODY:0:300}"; fi
 }
 
 # expect_eq "description" "value" "expected"
