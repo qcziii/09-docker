@@ -3,7 +3,7 @@ spring:
     name: shop
   datasource:
     # locally (IntelliJ): the database from docker compose published on localhost
-    url: jdbc:postgresql://localhost:5432/shop
+    url: ${SPRING_DATASOURCE_URL}
     username: shop
     password: shop
   sql:
