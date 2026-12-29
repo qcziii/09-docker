@@ -32,4 +32,4 @@ Port 8080 na komputerze nie jest zajęty przez nic innego. Ostatnio wdrażaliśm
 
 ## Kiedy skończysz
 
-`check.sh` ma wypisać `WYNIK: wszystkie sprawdzenia przeszły`. Na koniec `docker compose down -v`. Omówienie rozwiązania przedstawi prowadzący po zajęciach.
+`check.sh` ma wypisać `WYNIK: wszystkie sprawdzenia przeszły`. Na koniec `docker compose down -v`.
